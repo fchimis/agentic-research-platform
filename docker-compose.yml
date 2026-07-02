@@ -1,0 +1,206 @@
+# Agentic Research Platform — full local stack.
+#
+#   Core only (agents + gateway + ollama + postgres):
+#       docker compose up -d --build
+#   With self-hosted Langfuse observability:
+#       docker compose --profile observability up -d --build
+#
+# Shared Postgres holds two DBs: `postgres` (Langfuse) and `arp` (LangGraph
+# checkpointer), created by infra/postgres/init-arp.sql.
+
+x-agent-env: &agent-env
+  # Local, open-source models served by Ollama.
+  OLLAMA_BASE_URL: http://ollama:11434
+  LLM_MODEL: ${LLM_MODEL:-llama3.2}
+  VISION_MODEL: ${VISION_MODEL:-llava}
+  EMBED_MODEL: ${EMBED_MODEL:-nomic-embed-text}
+  RESEARCH_AGENT_URL: http://research-agent:8001
+  CRITIC_AGENT_URL: http://critic-agent:8002
+  SUMMARISER_AGENT_URL: http://summariser-agent:8003
+  MULTIMODAL_AGENT_URL: http://multimodal-agent:8004
+  POSTGRES_URL: postgresql://postgres:postgres@postgres:5432/arp
+  # Workflow controls (override in .env)
+  MAX_REVISIONS: ${MAX_REVISIONS:-1}
+  CONFIDENCE_THRESHOLD: ${CONFIDENCE_THRESHOLD:-0.65}
+  WEB_RESULTS: ${WEB_RESULTS:-5}
+  KNOWLEDGE_DIR: /data/knowledge
+  VECTOR_DIR: /data/chroma
+  # Observability (populated after you create a Langfuse project; safe if blank)
+  LANGFUSE_HOST: http://langfuse-web:3000
+  LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+  LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+
+services:
+  # ---------------- Core infra ----------------
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    environment:
+      # Keep models resident between calls (no cold reload each request).
+      OLLAMA_KEEP_ALIVE: "30m"
+      # Serve a couple of requests concurrently so the parallel research fan-out
+      # overlaps. Kept at 2 to fit a ~6GB laptop GPU; raise to 3-4 on bigger cards.
+      OLLAMA_NUM_PARALLEL: "2"
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  postgres:
+    image: postgres:17
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres/init-arp.sql:/docker-entrypoint-initdb.d/init-arp.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  # ---------------- A2A agent services (one container each) ----------------
+  research-agent:
+    build: { context: ., dockerfile: services/research_agent/Dockerfile }
+    environment: *agent-env
+    ports: ["8001:8001"]
+    volumes: ["./data:/data"]
+    depends_on: { ollama: { condition: service_started } }
+
+  critic-agent:
+    build: { context: ., dockerfile: services/critic_agent/Dockerfile }
+    environment: *agent-env
+    ports: ["8002:8002"]
+    depends_on: { ollama: { condition: service_started } }
+
+  summariser-agent:
+    build: { context: ., dockerfile: services/summariser_agent/Dockerfile }
+    environment: *agent-env
+    ports: ["8003:8003"]
+    depends_on: { ollama: { condition: service_started } }
+
+  multimodal-agent:
+    build: { context: ., dockerfile: services/multimodal_agent/Dockerfile }
+    environment: *agent-env
+    ports: ["8004:8004"]
+    depends_on: { ollama: { condition: service_started } }
+
+  # ---------------- Orchestrator gateway (FastAPI + LangGraph) ----------------
+  gateway:
+    build: { context: ., dockerfile: services/gateway/Dockerfile }
+    environment: *agent-env
+    ports: ["8000:8000"]
+    volumes: ["./data:/data"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      research-agent: { condition: service_started }
+      critic-agent: { condition: service_started }
+      summariser-agent: { condition: service_started }
+      multimodal-agent: { condition: service_started }
+
+  # ---------------- Streamlit UI (streaming) ----------------
+  ui:
+    build: { context: ., dockerfile: services/ui/Dockerfile }
+    environment:
+      GATEWAY_URL: http://gateway:8000
+    ports: ["8501:8501"]
+    depends_on:
+      gateway: { condition: service_started }
+
+  # ---------------- Observability: self-hosted Langfuse v3 ----------------
+  langfuse-web:
+    image: langfuse/langfuse:3
+    profiles: ["observability"]
+    depends_on: &lf-deps
+      postgres: { condition: service_healthy }
+      clickhouse: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      minio: { condition: service_healthy }
+    ports: ["3000:3000"]
+    environment: &lf-env
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/postgres
+      NEXTAUTH_URL: http://localhost:3000
+      NEXTAUTH_SECRET: "changeme-nextauth-secret"
+      SALT: "changeme-salt"
+      # Must be a 64-char hex string. Quoted so YAML doesn't parse it as a number.
+      ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: clickhouse
+      CLICKHOUSE_CLUSTER_ENABLED: "false"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_AUTH: myredissecret
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: miniosecret
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+
+  langfuse-worker:
+    image: langfuse/langfuse-worker:3
+    profiles: ["observability"]
+    depends_on: *lf-deps
+    environment: *lf-env
+
+  clickhouse:
+    image: clickhouse/clickhouse-server
+    profiles: ["observability"]
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: clickhouse
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    healthcheck:
+      test: wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    profiles: ["observability"]
+    command: --requirepass myredissecret --maxmemory-policy noeviction
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 10s
+      retries: 10
+
+  minio:
+    image: minio/minio
+    profiles: ["observability"]
+    entrypoint: sh
+    command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" --console-address ":9001" /data'
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: miniosecret
+    ports:
+      - "9091:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  ollama_data:
+  postgres_data:
+  clickhouse_data:
+  minio_data:

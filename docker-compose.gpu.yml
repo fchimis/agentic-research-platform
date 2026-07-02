@@ -1,0 +1,20 @@
+# GPU override — layer over the base compose to give Ollama an NVIDIA GPU:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+#
+# Requirements:
+#   - NVIDIA GPU + current NVIDIA driver on Windows
+#   - Docker Desktop using the WSL2 backend (Settings → General)
+#   - `nvidia-smi` works in your shell
+#
+# AMD/Intel GPUs cannot be passed into Linux containers on Windows — leave this
+# file unused and run CPU-only, or run Ollama natively on Windows instead.
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

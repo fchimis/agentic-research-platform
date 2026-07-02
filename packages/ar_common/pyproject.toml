@@ -1,0 +1,41 @@
+[project]
+name = "ar-common"
+version = "0.1.0"
+description = "Shared library: agent logic, tools, A2A transport, LLM + observability"
+requires-python = ">=3.11"
+dependencies = [
+    # A2A protocol (pinned — verified against this exact version)
+    "a2a-sdk[http-server,telemetry]==1.1.0",
+    # Orchestration + local models
+    "langgraph>=1.0.0",
+    "langgraph-checkpoint-postgres>=2.0.0",
+    "psycopg[binary,pool]>=3.2.0",
+    "langchain>=0.3.0",
+    "langchain-core>=0.3.0",
+    "langchain-community>=0.3.0",
+    "langchain-ollama>=0.2.0",
+    # Real tools
+    "ddgs>=6.0.0",
+    "langchain-chroma>=0.1.4",
+    "chromadb>=0.5.0",
+    # Multimodal
+    "pillow>=10.0.0",
+    "pdf2image>=1.17.0",
+    # Observability
+    "langfuse>=3.0.0",
+    "opentelemetry-sdk>=1.27.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.27.0",
+    # Infra
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.3.0",
+    "httpx>=0.27.0",
+    "uvicorn>=0.30.0",
+    "python-dotenv>=1.0.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ar_common"]
